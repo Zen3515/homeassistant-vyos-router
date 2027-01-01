@@ -23,7 +23,7 @@ Home Assistant also logs a warning when loading custom integrations. That warnin
 Use Home Assistant **2025.8.0 or later**. Enable the [VyOS HTTP API](https://docs.vyos.io/en/latest/configuration/service/https.html) and make sure Home Assistant can reach the router. The router must provide DHCP lease and reservation data.
 
 - **HACS** — Add `https://github.com/Zen3515/homeassistant-vyos-router` as a custom repository of type **Integration**, then install or update **VyOS Router**.
-- **Manual** — Copy `custom_components/vyos` into your Home Assistant configuration directory under `custom_components/`. If using `vyos.zip`, extract its contents directly into `/config/custom_components/vyos/`. The manifest should be at `/config/custom_components/vyos/manifest.json`.
+- **Manual** — Download `vyos-manual.zip` from [GitHub Releases](https://github.com/Zen3515/homeassistant-vyos-router/releases) and extract it beside `configuration.yaml`. If using the HACS archive `vyos.zip`, extract it directly into `/config/custom_components/vyos/`. Both methods put the manifest at `/config/custom_components/vyos/manifest.json`.
 
 Restart Home Assistant after installation or upgrade.
 
@@ -62,6 +62,14 @@ Run the tests with Python 3.14. They load the custom integration into Home Assis
 python3.14 -m venv .venv
 .venv/bin/python -m pip install -r requirements-test.txt
 .venv/bin/python -m pytest -q
-.venv/bin/ruff check custom_components tests
-.venv/bin/ruff format --check custom_components tests
+.venv/bin/ruff check custom_components tests tools
+.venv/bin/ruff format --check custom_components tests tools
 ```
+
+## Releases
+
+Pushing a calendar tag such as `v2027.01.2` starts **Check and release VyOS Router**. Months can be padded or unpadded. The workflow uses the tag to set the Home Assistant version, so `v2027.01.2` produces `2027.1.2`. Once HACS, Hassfest and the tests pass, it creates a GitHub release with generated notes and both ZIPs.
+
+For an existing tag such as `v2027.01.1`, open **Actions → Check and release VyOS Router → Run workflow** on `main` and enter the tag. The builder reads the tagged files. For `v2027.01.1` only, it also removes a literal example URL from the setup help to satisfy Hassfest.
+
+To build both installers locally in `dist/` without publishing, run `python3 tools/build_release.py v2027.01.1` from a checkout containing the tag.

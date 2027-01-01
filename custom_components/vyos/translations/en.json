@@ -13,7 +13,7 @@
           "version_dhcp_server": "DHCP server configuration version"
         },
         "data_description": {
-          "url": "Include the scheme and any custom port, for example https://router.example:8443.",
+          "url": "Use HTTPS and include the port if it differs from 443.",
           "tracker_interfaces": "Separate names with commas, for example eth1, eth2. Leave blank to check all interfaces.",
           "detection_time": "How long a client stays home after its last ARP sighting. Set to 0 to mark it away on the first missed poll.",
           "version_dhcp_server": "Both MAC formats are detected automatically. If both exist, versions up to 7 prefer mac-address and higher versions prefer mac."
