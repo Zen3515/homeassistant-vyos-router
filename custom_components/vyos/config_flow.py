@@ -1,143 +1,249 @@
-"""Config flow for VyOS integration."""
+"""Set up, reconfigure and authenticate a VyOS Router."""
 
-import logging
-import voluptuous as vol
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal
+
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.const import CONF_API_KEY, CONF_URL, CONF_VERIFY_SSL
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
-    CONF_DETECTION_TIME,
-    get_data_schema,
-    DOMAIN,
-    CONF_TRACKER_INTERFACE,
-    CONF_URL,
-    CONF_API_KEY,
-    CONF_VERIFY_SSL,
     CONF_CONFIG_VERSION_DHCP_SERVER,
+    CONF_DETECTION_TIME,
+    CONF_TRACKER_INTERFACE,
+    DEFAULT_CONFIG_VERSION_DHCP_SERVER,
+    DEFAULT_DETECTION_TIME,
+    DOMAIN,
+    ENTRIES_MINOR_VERSION,
+    ENTRIES_VERSION,
+    MAX_DETECTION_TIME,
 )
-from .vyosapi import VyOSApi, VyOSApiError
+from .router import (
+    create_api,
+    dhcp_version,
+    entry_settings,
+    normalize_url,
+    tracker_interfaces,
+)
+from .vyosapi import VyOSApiError, VyOSAuthError, VyOSResponseError
 
-from homeassistant import config_entries, core
-from homeassistant.core import callback
-from homeassistant.helpers import aiohttp_client
+# Current HA aliases voluptuous to probatio. Older versions use voluptuous.
+if TYPE_CHECKING:
+    import probatio as vol
+else:
+    import voluptuous as vol
 
-_LOGGER = logging.getLogger(__name__)
+KEY_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
-async def validate_input(hass: core.HomeAssistant, data):
-    """Validate the user input allows us to connect.
-
-    Data has the keys from DATA_SCHEMA with values provided by the user.
-    """
-    session = aiohttp_client.async_get_clientsession(hass)
-
-    conf = data
-    url: str = conf[CONF_URL]
-    api_key: str = conf[CONF_API_KEY]
-    verify_ssl: bool = conf[CONF_VERIFY_SSL]
-    cofnig_dhcp_server_version: int = conf[CONF_CONFIG_VERSION_DHCP_SERVER]
-    # config flow can't handle list
-    tracker_interfaces_input: str = conf[CONF_TRACKER_INTERFACE]
-    tracker_interfaces = [
-        iface.strip() for iface in tracker_interfaces_input.split(",")
-    ]
-    detection_time: list[str] = conf[CONF_DETECTION_TIME]
-
-    session = aiohttp_client.async_get_clientsession(hass)
-    vyos_api = VyOSApi(session, url, api_key, verify_ssl)
-
-    try:
-        await vyos_api.get_present_arp_clients(tracker_interfaces)
-    except Exception as err:
-        _LOGGER.exception("Failure while connecting to VyOS API endpoint")
-        raise VyOSApiError from err
-
-    if len(tracker_interfaces) > 0:
-        # Verify that specified tracker interfaces are valid
-        interfaces = await vyos_api.list_interfaces()
-        for interface in tracker_interfaces:
-            if interface not in interfaces:
-                _LOGGER.error(
-                    "Specified VyOS tracker interface %s is not found", interface
-                )
-                raise VyOSApiError(
-                    "Specified VyOS tracker interface %s is not found".format(interface)
-                )
-
-    # Return info that you want to store in the config entry.
+def _tracking_fields(defaults: Mapping[str, Any]) -> dict:
+    """Use suggested values so clearing the interface list actually clears it."""
     return {
-        "title": f"VyOS - {url}",
-        CONF_URL: url,
-        CONF_API_KEY: api_key,
-        CONF_CONFIG_VERSION_DHCP_SERVER: cofnig_dhcp_server_version,
-        CONF_VERIFY_SSL: verify_ssl,
-        CONF_TRACKER_INTERFACE: tracker_interfaces_input,
-        CONF_DETECTION_TIME: detection_time,
+        vol.Optional(
+            CONF_TRACKER_INTERFACE,
+            description={"suggested_value": defaults.get(CONF_TRACKER_INTERFACE, "")},
+        ): str,
+        vol.Required(
+            CONF_DETECTION_TIME,
+            default=defaults.get(CONF_DETECTION_TIME, DEFAULT_DETECTION_TIME),
+        ): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_DETECTION_TIME)),
+        vol.Required(
+            CONF_CONFIG_VERSION_DHCP_SERVER,
+            default=defaults.get(
+                CONF_CONFIG_VERSION_DHCP_SERVER, DEFAULT_CONFIG_VERSION_DHCP_SERVER
+            ),
+        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=2**31 - 1)),
     }
 
 
+def _connection_schema(
+    defaults: Mapping[str, Any], *, reconfigure: bool = False
+) -> vol.Schema:
+    """Share validation and defaults across the setup form and legacy imports."""
+    fields = {
+        vol.Required(
+            CONF_URL, description={"suggested_value": defaults.get(CONF_URL, "")}
+        ): str,
+        vol.Required(CONF_API_KEY): KEY_SELECTOR,
+        vol.Required(
+            CONF_VERIFY_SSL, default=defaults.get(CONF_VERIFY_SSL, not reconfigure)
+        ): bool,
+    }
+    if not reconfigure:
+        fields.update(_tracking_fields(defaults))
+    return vol.Schema(fields)
+
+
+async def _validate(
+    hass: HomeAssistant,
+    data: Mapping[str, Any],
+    *,
+    mode: Literal["setup", "options", "reauth"] = "setup",
+) -> str | None:
+    """Return a translated error key for setup or options."""
+    if mode == "options" and not data.get(CONF_TRACKER_INTERFACE):
+        return None
+    try:
+        api = create_api(hass, data)
+        interfaces = tracker_interfaces(data)
+        if mode != "options":
+            await api.get_present_arp_clients(interfaces)
+        if interfaces:
+            available = await api.list_interfaces()
+            # Test interface access during key rotation, but let users fix
+            # renamed interfaces separately in the tracking options.
+            if mode != "reauth" and interfaces - available:
+                return "invalid_interface"
+        if mode != "options":
+            await api.get_dhcp_lease()
+            await api.get_static_mappings(dhcp_version(data))
+    except ConfigEntryError:
+        return "invalid_settings"
+    except VyOSAuthError:
+        return "invalid_auth"
+    except VyOSResponseError:
+        return "invalid_response"
+    except VyOSApiError:
+        return "cannot_connect"
+    return None
+
+
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for vyos-router."""
+    """Configure the connection, keeping credentials out of entry identifiers."""
 
-    VERSION = 1
+    VERSION = ENTRIES_VERSION
+    MINOR_VERSION = ENTRIES_MINOR_VERSION
 
-    async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
-        errors = {}
-        if user_input is not None:
+    async def async_step_user(self, user_input=None) -> ConfigFlowResult:
+        """Handle setup."""
+        return await self._connection_step("user", user_input)
 
-            await self.async_set_unique_id(
-                user_input[CONF_URL] + user_input[CONF_API_KEY]
-            )
-            self._abort_if_unique_id_configured()
+    async def async_step_import(self, user_input) -> ConfigFlowResult:
+        """Validate imported settings like a manual setup."""
+        try:
+            data = _connection_schema({})(user_input)
+        except vol.Invalid:
+            return self.async_abort(reason="invalid_import")
+        return await self.async_step_user(data)
 
-            try:
-                info = await validate_input(self.hass, user_input)
-                return self.async_create_entry(title=info["title"], data=user_input)
-            except VyOSApiError:
-                errors["base"] = "invalid config"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="user", data_schema=get_data_schema(), errors=errors
+    async def async_step_reconfigure(self, user_input=None) -> ConfigFlowResult:
+        """Replace the connection details in place."""
+        return await self._connection_step(
+            "reconfigure", user_input, self._get_reconfigure_entry()
         )
 
-    async def async_step_import(self, user_input):
-        """Handle import."""
-        return await self.async_step_user(user_input)
+    def _already_configured(
+        self, url: str, entry: config_entries.ConfigEntry | None
+    ) -> bool:
+        """Match router addresses independently of the API key."""
+        return any(
+            other is not entry and normalize_url(other.data.get(CONF_URL)) == url
+            for other in self._async_current_entries()
+        )
+
+    async def _connection_step(
+        self,
+        step: str,
+        user_input: dict[str, Any] | None,
+        entry: config_entries.ConfigEntry | None = None,
+    ) -> ConfigFlowResult:
+        """Validate a new or existing router before saving changes."""
+        errors = {}
+        defaults = entry.data if entry else {}
+        if user_input is not None:
+            data = dict(user_input)
+            defaults = data
+            if not (url := normalize_url(data[CONF_URL])):
+                errors[CONF_URL] = "invalid_url"
+            elif not data[CONF_API_KEY].strip():
+                errors[CONF_API_KEY] = "invalid_auth"
+            elif self._already_configured(url, entry):
+                return self.async_abort(reason="already_configured")
+            else:
+                data[CONF_URL] = url
+                if entry is None:
+                    data.setdefault(CONF_TRACKER_INTERFACE, "")
+                settings = {**entry_settings(entry), **data} if entry else data
+                if error := await _validate(self.hass, settings):
+                    errors["base"] = error
+                elif self._already_configured(url, entry):
+                    # Another flow may have finished while the router responded.
+                    return self.async_abort(reason="already_configured")
+                elif entry is not None:
+                    title = entry.title
+                    if title == f"VyOS - {entry.data.get(CONF_URL)}":
+                        title = f"VyOS - {url}"
+                    return self.async_update_reload_and_abort(
+                        entry, title=title, data_updates=data
+                    )
+                else:
+                    return self.async_create_entry(title=f"VyOS - {url}", data=data)
+
+        return self.async_show_form(
+            step_id=step,
+            data_schema=_connection_schema(defaults, reconfigure=entry is not None),
+            errors=errors,
+        )
+
+    async def async_step_reauth(self, entry_data) -> ConfigFlowResult:
+        """Prompt for a replacement key after the router rejects one."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None) -> ConfigFlowResult:
+        """Validate the new key against the saved URL."""
+        errors = {}
+        if user_input is not None:
+            entry = self._get_reauth_entry()
+            data = {**entry_settings(entry), **user_input}
+            if not user_input[CONF_API_KEY].strip():
+                errors[CONF_API_KEY] = "invalid_auth"
+            elif error := await _validate(self.hass, data, mode="reauth"):
+                errors["base"] = error
+            else:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates=user_input
+                )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_API_KEY): KEY_SELECTOR}),
+            errors=errors,
+        )
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> config_entries.OptionsFlow:
-        """Create the options flow."""
-        return OptionsFlowHandler(config_entry)
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        """Manage presence settings separately from credentials."""
+        return OptionsFlowHandler()
 
 
-class OptionsFlowHandler(config_entries.OptionsFlow):
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
+class OptionsFlowHandler(config_entries.OptionsFlowWithReload):
+    """Save tracking settings and reload the entry once."""
 
-    async def async_step_init(self, user_input=None):
-        return await self.async_step_user()
-
-    async def async_step_user(self, user_input=None):
-        """Manage the options."""
+    async def async_step_init(self, user_input=None) -> ConfigFlowResult:
+        """Allow an empty filter to restore tracking across all interfaces."""
+        entry = self.config_entry
+        defaults = entry_settings(entry)
         errors = {}
-        if user_input is None:
-            user_input = {}
-
-        data = self.config_entry.data
-
-        filled_data_schema = get_data_schema(
-            default_CONF_URL=data[CONF_URL],
-            default_CONF_API_KEY=data[CONF_API_KEY],
-            default_CONF_CONFIG_VERSION_DHCP_SERVER=data[CONF_CONFIG_VERSION_DHCP_SERVER],
-            default_CONF_VERIFY_SSL=data[CONF_VERIFY_SSL],
-            default_CONF_TRACKER_INTERFACE=data[CONF_TRACKER_INTERFACE],
-            default_CONF_DETECTION_TIME=data[CONF_DETECTION_TIME],
-        )
-
+        if user_input is not None:
+            user_input.setdefault(CONF_TRACKER_INTERFACE, "")
+            defaults.update(user_input)
+            if error := await _validate(self.hass, defaults, mode="options"):
+                errors["base"] = error
+            else:
+                return self.async_create_entry(
+                    title="", data={**entry.options, **user_input}
+                )
         return self.async_show_form(
-            step_id="user", data_schema=filled_data_schema, errors=errors
+            step_id="init",
+            data_schema=vol.Schema(_tracking_fields(defaults)),
+            errors=errors,
         )

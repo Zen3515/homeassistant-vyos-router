@@ -1,237 +1,289 @@
-import logging
+"""Combine VyOS DHCP and ARP data into one snapshot per refresh."""
 
-from .util import deep_update
+import asyncio
+import logging
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_API_KEY, CONF_URL, CONF_VERIFY_SSL
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
+from yarl import URL
+
 from .const import (
-    ATTR_DEVICE_TRACKER,
-    CONF_URL,
+    CONF_CONFIG_VERSION_DHCP_SERVER,
     CONF_DETECTION_TIME,
     CONF_TRACKER_INTERFACE,
-    CONF_CONFIG_VERSION_DHCP_SERVER,
+    DEFAULT_CONFIG_VERSION_DHCP_SERVER,
     DEFAULT_DETECTION_TIME,
-    VyOSDeviceDataType,
+    MAX_DETECTION_TIME,
 )
-from .vyosapi import VyOSApi
-
-from typing import Any, Literal, Optional, Union
-from datetime import datetime, timedelta
-from functools import reduce
-
-from homeassistant.core import HomeAssistant
-from homeassistant.util import dt as dt_util, slugify
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
-
+from .vyosapi import ClientRecords, VyOSApi, VyOSApiError, VyOSAuthError
 
 _LOGGER = logging.getLogger(__name__)
 
 
+def normalize_url(value: str | None) -> str | None:
+    """Reject unsafe API destinations before sending any credentials."""
+    if not isinstance(value, str) or any(c.isspace() for c in value.strip()):
+        return None
+    try:
+        url = URL(value.strip())
+        if (
+            url.scheme != "https"
+            or not url.host
+            or not url.port
+            or url.user is not None
+            or url.password is not None
+            or url.query_string
+            or url.fragment
+        ):
+            return None
+        return str(url).rstrip("/")
+    except ValueError:
+        return None
+
+
+def create_api(hass: HomeAssistant, data: Mapping[str, Any]) -> VyOSApi:
+    """Use the same TLS settings for setup, validation and polling."""
+    url = normalize_url(data.get(CONF_URL))
+    key = data.get(CONF_API_KEY)
+    verify_ssl = data.get(CONF_VERIFY_SSL, False)
+    if (
+        not url
+        or not isinstance(key, str)
+        or not key.strip()
+        or not isinstance(verify_ssl, bool)
+    ):
+        raise ConfigEntryError("Reconfigure VyOS Router with the HTTPS API URL and key")
+    session = async_get_clientsession(hass, verify_ssl=verify_ssl)
+    return VyOSApi(session, url, key)
+
+
+def entry_settings(entry: ConfigEntry) -> dict[str, Any]:
+    """Apply only tracking options so credentials always use the saved endpoint."""
+    data = dict(entry.data)
+    for key in (
+        CONF_TRACKER_INTERFACE,
+        CONF_DETECTION_TIME,
+        CONF_CONFIG_VERSION_DHCP_SERVER,
+    ):
+        if key in entry.options:
+            data[key] = entry.options[key]
+    return data
+
+
+def tracker_interfaces(data: Mapping[str, Any]) -> set[str]:
+    """An empty interface filter means all interfaces."""
+    value = data.get(CONF_TRACKER_INTERFACE) or ""
+    if not isinstance(value, str):
+        raise ConfigEntryError("Check the interface list in the VyOS tracking options")
+    return {name.strip() for name in value.split(",") if name.strip()}
+
+
+def dhcp_version(data: Mapping[str, Any]) -> int:
+    """Validate the setting before using saved or reconfigured entries."""
+    version = data.get(
+        CONF_CONFIG_VERSION_DHCP_SERVER, DEFAULT_CONFIG_VERSION_DHCP_SERVER
+    )
+    if type(version) is not int or version < 1:
+        raise ConfigEntryError("Check the DHCP version in the VyOS tracking options")
+    return version
+
+
+@dataclass(frozen=True)
 class VyOSDevice:
-    """Represents a network device."""
+    """A client's DHCP metadata and most recent ARP observation."""
 
-    def __init__(self, mac: str, params: VyOSDeviceDataType) -> None:
-        """Initialize the network device."""
-        self._mac = mac
-        self._params = params
-        self._last_seen: Optional[datetime] = None
-        self._attrs: dict[str, Any] = {}
-
-    @property
-    def name(self) -> str:
-        """Return device name."""
-        return self._params.get("hostname", slugify(self.mac))
-
-    @property
-    def ip_address(self) -> str:
-        """Return device primary ip address."""
-        return self._params["ip"]
-
-    @property
-    def mac(self) -> str:
-        """Return device mac."""
-        return self._mac
-
-    @property
-    def last_seen(self) -> Optional[datetime]:
-        """Return device last seen."""
-        return self._last_seen
-
-    @property
-    def attrs(self) -> dict[str, Any]:
-        """Return device attributes."""
-        attr_data = self._params
-        for attr in ATTR_DEVICE_TRACKER:
-            if attr in attr_data:
-                self._attrs[slugify(attr)] = attr_data[attr]
-
-    def update(
-        self,
-        params: Optional[VyOSDeviceDataType] = None,
-        active: bool = False,
-    ) -> None:
-        """Update Device params."""
-        if params is not None:
-            self._params = params
-        if active:
-            self._last_seen = dt_util.utcnow()
-        return self._attrs
+    details: dict[str, str]
+    last_seen: datetime | None
+    connected: bool
 
 
-class VyOSData:
-    """Handle all communication with the VyOS API."""
-
-    def __init__(
-        self, hass: HomeAssistant, config_entry: ConfigEntry, api: VyOSApi
-    ) -> None:
-        """Initialize the VyOS Client."""
-        self.hass = hass
-        self.config_entry = config_entry
-        self.api = api
-        conf = config_entry.data
-        self.tracker_interfaces: list[str] = [
-            iface.strip() for iface in conf[CONF_TRACKER_INTERFACE].split(",")
-        ]
-        self.all_devices: dict[str, VyOSDeviceDataType] = {}
-        self.devices: dict[str, VyOSDevice] = {}
-        self.conf_mac_name: Literal["mac", "mac-address"]
-        self.load_config_paths()
-
-    @staticmethod
-    def load_mac(devices: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Load dictionary using MAC address as key."""
-        mac_devices = {}
-        for device in devices:
-            if "mac" in device:
-                mac = device["mac"]
-                mac_devices[mac] = device
-        return mac_devices
-
-    def restore_device(self, mac: str) -> None:
-        """Restore a missing device after restart."""
-        device_data = self.all_devices[mac]
-        self.devices[mac] = VyOSDevice(mac, device_data)
-
-    def load_config_paths(self) -> None:
-        """
-        Different version of vyos has differnt config path.
-        In this function we check which version to use.
-        """
-        conf = self.config_entry.data
-        dhcp_server_version = conf[CONF_CONFIG_VERSION_DHCP_SERVER]
-        if dhcp_server_version <= 7:
-            self.conf_mac_name = "mac-address"
-        else:
-            self.conf_mac_name = "mac"
-
-    async def update_devices(self) -> None:
-        """Get list of devices with latest status."""
-        # get from static mapping to get the hostname and mac
-        # get from dhcp lease to get the hostname
-        # get from arp table to know the one that is online
-        static_mapping_co_routine = self.api.get_config(
-            ["service", "dhcp-server", "shared-network-name"]
+def _client_candidates(
+    leases: ClientRecords, reservations: ClientRecords
+) -> ClientRecords:
+    """Prefer active leases, retaining reservations and fallback names."""
+    clients = {}
+    for mac in leases.keys() | reservations.keys():
+        static = reservations.get(mac, [])
+        records = sorted(
+            leases.get(mac, []),
+            key=lambda row: row.get("lease_start", ""),
+            reverse=True,
         )
-        dhcp_lease_co_routine = self.api.get_dhcp_lease()
-        arp_table_co_routine = self.api.get_present_arp_clients(self.tracker_interfaces)
-
-        static_mapping_host_detail: dict[
-            str, dict[Literal["mac", "ip", "hostname"], str]
-        ] = {}
-
-        shared_network_name_dict: dict[str, dict[str, Any]]
-        subnet_dict: dict[str, dict[str, Any]]
-        mapping_detail: dict[
-            Literal["ip-address", "mac", "static-mapping-parameters"],
-            Union[str, list[str]],
-        ]
-        # shared_network_name = Lan
-        # subnet_name = 192.168.1.0/24
-        for _shared_network_name, shared_network_name_dict in (
-            await static_mapping_co_routine
-        )["shared-network-name"].items():
-            for _subnet_name, subnet_dict in shared_network_name_dict["subnet"].items():
-                if "static-mapping" not in subnet_dict:
-                    # This subnet doesn't have any static-mapping definition
-                    continue
-                for hostname, mapping_detail in subnet_dict["static-mapping"].items():
-                    if self.conf_mac_name not in mapping_detail:
-                        continue
-                    ip = mapping_detail.get("ip-address", None)
-                    mac = mapping_detail[self.conf_mac_name]
-                    static_mapping_host_detail[mac] = {
-                        "mac": mac,
-                        "ip": ip,
-                        "hostname": hostname,
-                    }
-
-        self.all_devices = reduce(
-            deep_update,
-            (
-                static_mapping_host_detail,
-                (await dhcp_lease_co_routine),
-                # (await arp_table_co_routine),
-            ),
-        )
-        device_list = self.all_devices
-
-        # key of arp_table is ip
-        arp_table = await arp_table_co_routine
-
-        # in arp table, many ip could have the same mac address #1
-        arp_mac_to_ip: dict[str, str] = {}
-        for table_entry in arp_table.values():
-            arp_mac = table_entry.get("mac", None)
-            arp_ip = table_entry.get("ip", None)
-            if arp_mac is None:
-                continue
-            arp_mac_to_ip[arp_mac] = arp_mac_to_ip.get(arp_mac, None) or arp_ip
-        # Update device_list to add ip address, if possible
-        for mac, params in device_list.items():
-            original_ip = params.get("ip", None)
-            arp_ip = arp_mac_to_ip.get(mac, None)
-            device_list[mac].update({"ip": original_ip or arp_ip})
-
-        arp_presence_ip = {table_entry["ip"] for table_entry in arp_table.values() if table_entry.get("arp_state", None)
-                           in VyOSApi.PRESENCE_ARP_STATES}
-
-        for mac, params in device_list.items():
-            if mac not in self.devices:
-                self.devices[mac] = VyOSDevice(mac, self.all_devices.get(mac, {}))
-            else:
-                self.devices[mac].update(params=self.all_devices.get(mac, {}))
-            # is_active = params.get("arp_state", None) in VyOSApi.PRESENCE_ARP_STATES
-            is_active = params.get("ip", None) in arp_presence_ip
-            self.devices[mac].update(active=is_active)
+        active = [row for row in records if row["lease_state"].lower() == "active"]
+        for row in active:
+            if "hostname" not in row and static:
+                match = next((s for s in static if s.get("ip") == row["ip"]), static[0])
+                row["hostname"] = match["hostname"]
+        clients[mac] = active + static or records
+    return clients
 
 
-class VyOSApiDataUpdateCoordinator(DataUpdateCoordinator):
-    """VyOSApi Router Object."""
+def _match_clients(
+    clients: ClientRecords, arp: list[dict[str, str]]
+) -> dict[str, dict[str, str]]:
+    """Select a directly observed address before considering proxy ARP."""
+    by_mac = {row["mac"]: row for row in arp}
+    by_address = {(row["ip"], row["mac"]): row for row in arp}
 
-    def __init__(
-        self, hass: HomeAssistant, config_entry: ConfigEntry, api: VyOSApi
-    ) -> None:
-        """Initialize the VyOSApi Client."""
-        self.hass = hass
-        self.config_entry: ConfigEntry = config_entry
-        self.api = api
-        self.vyos_data = VyOSData(hass, config_entry, api)
-        conf = config_entry.data
+    # Only infer a proxy when the MAC serves distinct addresses on one
+    # interface and the IP identifies exactly one neighbor and DHCP client.
+    neighbors = Counter(row["ip"] for row in arp)
+    addresses = Counter((row["interface"], row["mac"]) for row in arp)
+    owners: dict[str, set[str]] = defaultdict(set)
+    for mac, records in clients.items():
+        for record in records:
+            if (
+                "ip" in record
+                and record.get("lease_state", "active").lower() == "active"
+            ):
+                owners[record["ip"]].add(mac)
+    shared = {
+        row["ip"]: row
+        for row in arp
+        if addresses[row["interface"], row["mac"]] > 1
+        and neighbors[row["ip"]] == 1
+        and len(owners[row["ip"]]) == 1
+    }
+
+    matches = {}
+    for mac, records in clients.items():
+        selected = records[0]
+        sighting = None
+        for record in records:
+            ip = record.get("ip")
+            row = by_address.get((ip, mac)) if ip else by_mac.get(mac)
+            if row:
+                selected, sighting = record, row
+                break
+            if sighting is None and ip and ip in shared and mac in owners[ip]:
+                selected, sighting = record, shared[ip]
+        if sighting:
+            # A proxy's MAC must never replace the tracker's registry MAC.
+            selected = {
+                **selected,
+                "ip": sighting["ip"],
+                "interface": sighting["interface"],
+                "arp_state": sighting["arp_state"],
+            }
+        matches[mac] = selected
+    return matches
+
+
+class VyOSCoordinator(DataUpdateCoordinator[dict[str, VyOSDevice]]):
+    """Poll the router once for all trackers."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         super().__init__(
-            self.hass,
+            hass,
             _LOGGER,
-            name=f"VyOS - {conf[CONF_URL]}",
+            config_entry=entry,
+            name=entry.title,
             update_interval=timedelta(seconds=10),
         )
+        data = entry_settings(entry)
+        self.api = create_api(hass, entry.data)
+        self.interfaces = tracker_interfaces(data)
+        # Capture the source now. Reconfiguration changes entry.data before
+        # the old entities save their state on unload.
+        self.restore_scope = {
+            "entry_id": entry.entry_id,
+            "url": normalize_url(entry.data[CONF_URL]),
+            "interfaces": sorted(self.interfaces),
+        }
+        self.dhcp_version = dhcp_version(data)
+        delay = data.get(CONF_DETECTION_TIME, DEFAULT_DETECTION_TIME)
+        if type(delay) is not int or not 0 <= delay <= MAX_DETECTION_TIME:
+            raise ConfigEntryError("Check the away delay in the VyOS tracking options")
+        self.detection_time = timedelta(seconds=delay)
 
-    @property
-    def option_detection_time(self) -> timedelta:
-        """Config entry option defining number of seconds from last seen to away."""
-        return timedelta(
-            seconds=self.config_entry.options.get(
-                CONF_DETECTION_TIME, DEFAULT_DETECTION_TIME
-            )
+    def _within_delay(self, last_seen: datetime, now: datetime) -> bool:
+        """Ignore future sightings if the system clock moved backwards."""
+        return (
+            last_seen.tzinfo is not None
+            and timedelta() <= now - last_seen < self.detection_time
         )
 
-    async def _async_update_data(self) -> None:
-        """Update VyOSApi devices information."""
-        # await self.hass.async_add_executor_job(self.vyos_data.update_devices)
-        await self.vyos_data.update_devices()
+    def restore_last_seen(self, mac: str, last_seen: datetime) -> None:
+        """Resume only the unused portion of an enabled tracker's away delay."""
+        device = self.data.get(mac)
+        if device and device.last_seen is not None:
+            return
+        if self._within_delay(last_seen, dt_util.utcnow()):
+            self.data[mac] = VyOSDevice(
+                device.details if device else {}, last_seen, True
+            )
+
+    async def _async_setup(self) -> None:
+        """Check configured interfaces only at startup."""
+        if not self.interfaces:
+            return
+        try:
+            missing = self.interfaces - await self.api.list_interfaces()
+        except VyOSAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except VyOSApiError as err:
+            raise UpdateFailed(str(err)) from err
+        if missing:
+            raise ConfigEntryError(
+                f"Unknown VyOS interfaces: {', '.join(sorted(missing))}. Check the tracking options."
+            )
+
+    async def _async_update_data(self) -> dict[str, VyOSDevice]:
+        """Keep the last successful snapshot when the router is unavailable."""
+        # Cancel and drain the other requests when one fails or the entry unloads.
+        try:
+            async with asyncio.TaskGroup() as group:
+                reservations = group.create_task(
+                    self.api.get_static_mappings(self.dhcp_version)
+                )
+                leases = group.create_task(self.api.get_dhcp_lease())
+                neighbors = group.create_task(
+                    self.api.get_present_arp_clients(self.interfaces)
+                )
+        except ExceptionGroup as errors:
+            if auth_errors := errors.subgroup(VyOSAuthError):
+                raise ConfigEntryAuthFailed(
+                    "VyOS rejected the API key"
+                ) from auth_errors
+            if errors.subgroup(VyOSApiError) is None:
+                raise
+            raise UpdateFailed(str(errors.exceptions[0])) from errors
+
+        clients = _client_candidates(leases.result(), reservations.result())
+        devices = _match_clients(clients, neighbors.result())
+        now = dt_util.utcnow()
+        snapshot = {}
+        for mac, details in devices.items():
+            if "arp_state" in details:
+                snapshot[mac] = VyOSDevice(details, now, True)
+            else:
+                snapshot[mac] = VyOSDevice(details, None, False)
+
+        # Preserve recent sightings even when the lease has disappeared.
+        for mac, device in (self.data or {}).items():
+            current = snapshot.get(mac)
+            if current and current.connected:
+                continue
+            if not device.last_seen or not self._within_delay(device.last_seen, now):
+                continue
+            if current:
+                details = current.details
+            else:
+                details = {
+                    k: v for k, v in device.details.items() if k in {"hostname", "ip"}
+                }
+            snapshot[mac] = VyOSDevice(details, device.last_seen, True)
+        return snapshot
+
+
+type VyOSConfigEntry = ConfigEntry[VyOSCoordinator]

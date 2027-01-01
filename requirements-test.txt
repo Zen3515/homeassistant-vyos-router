@@ -1,0 +1,4 @@
+pytest-homeassistant-custom-component==0.13.375
+ruff==0.17.8
+# The Home Assistant test fixtures use habluetooth.util.recover_adapter.
+habluetooth==7.2.1

@@ -1,219 +1,156 @@
-"""Device tracker support for VyOS routers."""
-from __future__ import annotations
+"""Device trackers for VyOS DHCP clients."""
 
-from .const import (
-    DOMAIN,
-    KEY_COORDINATOR,
-)
-from .router import VyOSApiDataUpdateCoordinator, VyOSDevice
-
-from typing import Any, Optional
 from datetime import datetime
 
+from homeassistant.components.device_tracker import ScannerEntity
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.util import dt as dt_util
-from homeassistant.helpers import entity_registry
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.components.device_tracker.const import (
-    DOMAIN as DEVICE_TRACKER,
-    SourceType,
-)
-from homeassistant.components.device_tracker.config_entry import ScannerEntity
-from homeassistant.config_entries import ConfigEntry
 
-# BELOW ARE DEPRICATED
+from .const import DOMAIN
+from .router import VyOSConfigEntry, VyOSCoordinator
+from .vyosapi import MAC_PATTERN
 
-# async def async_get_scanner(hass: HomeAssistant, config: ConfigType) -> DeviceScanner:
-#     """Configure the OPNSense device_tracker."""
-#     interface_client = hass.data[OPNSENSE_DATA]["interfaces"]
-#     scanner = OPNSenseDeviceScanner(
-#         interface_client, hass.data[OPNSENSE_DATA][CONF_TRACKER_INTERFACE]
-#     )
-#     return scanner
-
-
-# class OPNSenseDeviceScanner(DeviceScanner):
-#     """This class queries a router running OPNsense."""
-
-#     def __init__(self, client, interfaces):
-#         """Initialize the scanner."""
-#         self.last_results = {}
-#         self.client = client
-#         self.interfaces = interfaces
-
-#     def _get_mac_addrs(self, devices):
-#         """Create dict with mac address keys from list of devices."""
-#         out_devices = {}
-#         for device in devices:
-#             if not self.interfaces:
-#                 out_devices[device["mac"]] = device
-#             elif device["intf_description"] in self.interfaces:
-#                 out_devices[device["mac"]] = device
-#         return out_devices
-
-#     def scan_devices(self):
-#         """Scan for new devices and return a list with found device IDs."""
-#         self.update_info()
-#         return list(self.last_results)
-
-#     def get_device_name(self, device):
-#         """Return the name of the given device or None if we don't know."""
-#         if device not in self.last_results:
-#             return None
-#         hostname = self.last_results[device].get("hostname") or None
-#         return hostname
-
-#     def update_info(self):
-#         """Ensure the information from the OPNSense router is up to date.
-
-#         Return boolean if scanning successful.
-#         """
-
-#         devices = self.client.get_arp()
-#         self.last_results = self._get_mac_addrs(devices)
-
-#     def get_extra_attributes(self, device):
-#         """Return the extra attrs of the given device."""
-#         if device not in self.last_results:
-#             return None
-#         if not (mfg := self.last_results[device].get("manufacturer")):
-#             return {}
-#         return {"manufacturer": mfg}
-
-# ABOVE ARE DEPRICATED
-
-# DEFAULT_DEVICE_NAME = "Unknown device"
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: VyOSConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up device tracker for VyOS component."""
-    coordinator: VyOSApiDataUpdateCoordinator = hass.data[DOMAIN][
-        config_entry.entry_id
-    ][KEY_COORDINATOR]
-    # vyos_api = hass.data[DOMAIN][config_entry.entry_id][VYOS_API]
-    # tracker_interfaces = hass.data[DOMAIN][config_entry.entry_id][CONF_TRACKER_INTERFACE]
-    # update_listener only use for reload config_entry, so, not use here
-    # update_listener = hass.data[DOMAIN][config_entry.entry_id][UPDATE_LISTENER]
-    tracked: dict[str, VyOSApiDataUpdateCoordinatorTracker] = {}
-
-    registry = entity_registry.async_get(hass)
-
-    # Restore clients that is not a part of active clients list.
-    for entity in registry.entities.values():
-
-        if (
-            entity.config_entry_id == config_entry.entry_id
-            and entity.domain == DEVICE_TRACKER
-        ):
-
-            if (
-                entity.unique_id in coordinator.vyos_data.devices
-                or entity.unique_id not in coordinator.vyos_data.all_devices
-            ):
-                continue
-            coordinator.vyos_data.restore_device(entity.unique_id)
+    """Restore known clients and discover new leases on each refresh."""
+    coordinator = entry.runtime_data
+    # Pre-upgrade trackers use the bare MAC. New IDs include the router
+    # because the entity registry is shared by every entry of this domain.
+    prefix = f"{entry.entry_id}_"
+    registered = {}
+    for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id):
+        if entity.domain != "device_tracker" or entity.platform != DOMAIN:
+            continue
+        mac = entity.unique_id.removeprefix(prefix)
+        if MAC_PATTERN.fullmatch(mac):
+            registered[mac.lower()] = entity
+    tracked: set[str] = set()
 
     @callback
-    def update_router() -> None:
-        """Update the status of the device."""
-        update_items(coordinator, async_add_entities, tracked)
+    def discover() -> None:
+        new = (coordinator.data.keys() | registered.keys()) - tracked
+        if new:
+            tracked.update(new)
+            entities = []
+            for mac in sorted(new):
+                existing = registered.get(mac)
+                unique_id = existing.unique_id if existing else prefix + mac
+                entities.append(
+                    VyOSTracker(
+                        coordinator,
+                        unique_id,
+                        unique_id.removeprefix(prefix),
+                        existing.original_name if existing else None,
+                    )
+                )
+            async_add_entities(entities)
 
-    config_entry.async_on_unload(coordinator.async_add_listener(update_router))
-
-    update_router()
-
-
-@callback
-def update_items(
-    coordinator: VyOSApiDataUpdateCoordinator,
-    async_add_entities: AddEntitiesCallback,
-    tracked: dict[str, VyOSApiDataUpdateCoordinatorTracker],
-):
-    """Update tracked device state from the hub."""
-    new_tracked: list[VyOSApiDataUpdateCoordinatorTracker] = []
-    for mac, device in coordinator.vyos_data.devices.items():
-        if mac not in tracked:
-            tracked[mac] = VyOSApiDataUpdateCoordinatorTracker(device, coordinator)
-            new_tracked.append(tracked[mac])
-
-    if new_tracked:
-        async_add_entities(new_tracked)
+    entry.async_on_unload(coordinator.async_add_listener(discover))
+    discover()
 
 
-# @callback
-# async def add_entities(
-#     vyos_api: VyOSApi,
-#     tracker_interfaces: list[str],
-#     async_add_entities: AddEntitiesCallback,
-#     tracked: set[str],
-# ) -> None:
-#     """Add new tracker entities from the router."""
-#     new_tracked = []
+class VyOSTracker(CoordinatorEntity[VyOSCoordinator], ScannerEntity, RestoreEntity):
+    """Track a MAC while preserving the registry's original capitalization."""
 
-#     arp_clients = await vyos_api.get_arp_clients(tracker_interfaces)
-
-#     for ip, interface, mac, state in arp_clients:
-#         if mac in tracked:
-#             continue
-
-#         new_tracked.append(VyOSDevice(ip, interface, mac, state))
-#         tracked.add(mac)
-
-#     if new_tracked:
-#         async_add_entities(new_tracked)
-
-
-class VyOSApiDataUpdateCoordinatorTracker(
-    CoordinatorEntity[VyOSApiDataUpdateCoordinator], ScannerEntity
-):
-    """Representation of a VyOS device."""
+    _unrecorded_attributes = frozenset({"lease_remaining"})
 
     def __init__(
-        self, device: VyOSDevice, coordinator: VyOSApiDataUpdateCoordinator
+        self,
+        coordinator: VyOSCoordinator,
+        unique_id: str,
+        mac: str,
+        previous_name: str | None,
     ) -> None:
-        """Initialize the tracked device."""
         super().__init__(coordinator)
-        self.device = device
-        self._attr_name = str(device.name)
-        self._attr_unique_id = device.mac
+        self._attr_unique_id = unique_id
+        self._attr_mac_address = mac
+        self._mac = mac.lower()
+        self._attr_name = self.hostname or previous_name or mac
+        # Newer HA requires this. Older ScannerEntity versions ignore it and
+        # annotate the inherited attribute as None.
+        self._attr_device_info = DeviceInfo(  # type: ignore[assignment]
+            connections={(CONNECTION_NETWORK_MAC, mac)}, name=self._attr_name
+        )
+
+    @property
+    def unique_id(self) -> str | None:
+        """Keep the physical MAC separate from the router-specific ID."""
+        return self._attr_unique_id
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData | None:
+        """Save the sighting time separately from public state attributes."""
+        device = self.coordinator.data.get(self._mac)
+        if not device or not device.connected or not device.last_seen:
+            return None
+        return RestoredExtraData(
+            {
+                "source": self.coordinator.restore_scope,
+                "mac": self._mac,
+                "last_seen": device.last_seen.isoformat(),
+            }
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Recover a recent sighting from the same router and interface filter."""
+        await super().async_added_to_hass()
+        if self.is_connected or not (stored := await self.async_get_last_extra_data()):
+            return
+        data = stored.as_dict()
+        if (
+            not isinstance(data, dict)
+            or data.get("mac") != self._mac
+            or data.get("source") != self.coordinator.restore_scope
+        ):
+            return
+        try:
+            last_seen = datetime.fromisoformat(data["last_seen"])
+        except (KeyError, TypeError, ValueError):
+            return
+        self.coordinator.restore_last_seen(self._mac, last_seen)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Pick up a name after restoring a client with no lease at startup."""
+        if hostname := self.hostname:
+            self._attr_name = hostname
+        super()._handle_coordinator_update()
 
     @property
     def is_connected(self) -> bool:
-        """Return true if the client is connected to the network."""
-        if (
-            self.device.last_seen
-            and (dt_util.utcnow() - self.device.last_seen)
-            < self.coordinator.option_detection_time
-        ):
-            return True
-        return False
+        """Return the latest presence including the configured away delay."""
+        device = self.coordinator.data.get(self._mac)
+        return device is not None and device.connected
 
     @property
-    def source_type(self) -> str:
-        """Return the source type of the client."""
-        return SourceType.ROUTER
+    def hostname(self) -> str | None:
+        """Return the DHCP hostname, if known."""
+        device = self.coordinator.data.get(self._mac)
+        return device.details.get("hostname") if device else None
 
     @property
-    def hostname(self) -> str:
-        """Return the hostname of the client."""
-        return self.device.name
+    def ip_address(self) -> str | None:
+        """Return the current IPv4 address."""
+        device = self.coordinator.data.get(self._mac)
+        return device.details.get("ip") if device else None
 
     @property
-    def mac_address(self) -> str:
-        """Return the mac address of the client."""
-        return self.device.mac
-
-    @property
-    def ip_address(self) -> str:
-        """Return the mac address of the client."""
-        return self.device.ip_address
-
-    @property
-    def extra_state_attributes(self) -> Optional[dict[str, Any]]:
-        """Return the device state attributes."""
-        return self.device.attrs if self.is_connected else None
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        """Expose lease and ARP metadata for connected clients."""
+        if not self.is_connected:
+            return None
+        return {
+            key: value
+            for key, value in self.coordinator.data[self._mac].details.items()
+            if key not in {"ip", "hostname"}
+        }

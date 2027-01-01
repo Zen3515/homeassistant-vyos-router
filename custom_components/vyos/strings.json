@@ -3,40 +3,76 @@
     "step": {
       "user": {
         "title": "Set up VyOS Router",
-        "description": "For **version_dhcp_server**, vyos-version 1.4 and below should use 7\nHowever, you could extract this information from the last line of `/config/config.boot` Or using this command\n```bash\ncat /config/config.boot | grep -Eo 'dhcp-server@[0-9]*'\n```",
+        "description": "Connect to the VyOS HTTP API to track DHCP clients using the router's ARP table.",
         "data": {
-          "url": "VyOS API [%key:common::config_flow::data::url%]",
-          "api_key": "[%key:common::config_flow::data::api_key%]",
-          "version_dhcp_server": "[%key:common::config_flow::data::version_dhcp_server%]",
-          "verify_ssl": "[%key:common::config_flow::data::verify_ssl%]",
-          "tracker_interfaces": "Interface to track arp (use comma without space to specify multiple interfaces)",
-          "detection_time": "Consider home interval (seconds)"
+          "url": "VyOS API URL",
+          "api_key": "API key",
+          "verify_ssl": "Verify TLS certificate",
+          "tracker_interfaces": "Interfaces to track",
+          "detection_time": "Away delay (seconds)",
+          "version_dhcp_server": "DHCP server configuration version"
+        },
+        "data_description": {
+          "url": "Include the scheme and any custom port, for example https://router.example:8443.",
+          "tracker_interfaces": "Separate names with commas, for example eth1, eth2. Leave blank to check all interfaces.",
+          "detection_time": "How long a client stays home after its last ARP sighting. Set to 0 to mark it away on the first missed poll.",
+          "version_dhcp_server": "Both MAC formats are detected automatically. If both exist, versions up to 7 prefer mac-address and higher versions prefer mac."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconnect VyOS Router",
+        "description": "Enter the API key again to confirm the connection. Tracking options are preserved.",
+        "data": {
+          "url": "VyOS API URL",
+          "api_key": "API key",
+          "verify_ssl": "Verify TLS certificate"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Update the VyOS API key",
+        "description": "The router rejected the saved key. Enter a valid key to resume tracking.",
+        "data": {
+          "api_key": "API key"
         }
       }
     },
-    "error": {},
+    "error": {
+      "invalid_url": "Enter the router's HTTPS URL without credentials, query parameters or a fragment.",
+      "invalid_auth": "Check your VyOS API key.",
+      "invalid_settings": "Check the saved router connection and tracking options.",
+      "invalid_interface": "One or more interfaces were not found. Check their names or leave the field blank.",
+      "invalid_response": "The router returned an unexpected response. Check that the URL points to the VyOS HTTP API.",
+      "cannot_connect": "Could not query the router. Check its URL, certificate and API configuration."
+    },
     "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+      "invalid_import": "The imported settings are invalid. Set up VyOS Router in Devices & services.",
+      "already_configured": "This router is already configured.",
+      "reconfigure_successful": "Router connection updated.",
+      "reauth_successful": "API key updated."
     }
   },
   "options": {
     "step": {
-      "user": {
-        "title": "Edit VyOS Router",
-        "description": "For **version_dhcp_server**, vyos-version 1.4 and below should use 7\nHowever, you could extract this information from the last line of `/config/config.boot` Or using this command\n```bash\ncat /config/config.boot | grep -Eo 'dhcp-server@[0-9]*'\n```",
+      "init": {
+        "title": "VyOS presence detection",
         "data": {
-          "url": "VyOS API url (needs https:// and port)",
-          "api_key": "Api key",
-          "version_dhcp_server": "Config version of dhcp-server",
-          "verify_ssl": "Use SSL",
-          "tracker_interfaces": "Interface to track arp (use comma without space to specify multiple interfaces)",
-          "detection_time": "Consider home interval (seconds)"
+          "tracker_interfaces": "Interfaces to track",
+          "detection_time": "Away delay (seconds)",
+          "version_dhcp_server": "DHCP server configuration version"
+        },
+        "data_description": {
+          "tracker_interfaces": "Separate names with commas, for example eth1, eth2. Leave blank to check all interfaces.",
+          "detection_time": "How long a client stays home after its last ARP sighting. Set to 0 to mark it away on the first missed poll.",
+          "version_dhcp_server": "Both MAC formats are detected automatically. If both exist, versions up to 7 prefer mac-address and higher versions prefer mac."
         }
       }
     },
-    "error": {},
-    "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+    "error": {
+      "invalid_auth": "Reconfigure the router with a valid API key.",
+      "invalid_settings": "Check the saved router connection and tracking options.",
+      "invalid_interface": "One or more interfaces were not found. Check their names or leave the field blank.",
+      "invalid_response": "The router returned an unexpected response. Check that the URL points to the VyOS HTTP API.",
+      "cannot_connect": "Could not query the router. Check its URL, certificate and API configuration."
     }
   }
 }

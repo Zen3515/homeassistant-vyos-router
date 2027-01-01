@@ -1,15 +1,11 @@
 {
   "domain": "vyos",
   "name": "VyOS Router",
-  "version": "2024.12.1",
+  "codeowners": ["@Zen3515"],
   "config_flow": true,
-  "documentation": "https://www.github.com/zen3515/homeassistant-vyos-router",
-  "requirements": [],
-  "codeowners": [
-    "@zen3515"
-  ],
+  "documentation": "https://github.com/Zen3515/homeassistant-vyos-router",
+  "integration_type": "hub",
   "iot_class": "local_polling",
-  "loggers": [
-    "vyos"
-  ]
+  "issue_tracker": "https://github.com/Zen3515/homeassistant-vyos-router/issues",
+  "version": "2027.1.1"
 }
